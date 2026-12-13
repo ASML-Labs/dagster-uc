@@ -20,6 +20,7 @@ from dagster_uc.config import (
     DagsterUserCodeChartConfiguration,
     DagsterUserCodeConfiguration,
     DockerConfiguration,
+    HelmConfiguration,
     HookScript,
     KubernetesConfiguration,
     KubernetesEnvVar,
@@ -129,7 +130,7 @@ def init_config(
         code_path=typer.prompt("Path of the Definitions python file inside docker image"),
         repository_root=typer.prompt("Path of project scope", default="."),
         dagster_version=typer.prompt(
-            "Version of dagster in project (should mirror dagster depoyment!)",
+            "Version of dagster in project (should mirror dagster deployment!)",
         ),
         cicd=typer.confirm(
             "Whether it's executed in CICD. If set to True, then the deployment_name is created from the env",
@@ -141,10 +142,11 @@ def init_config(
         use_project_name=typer.confirm(
             "Whether to use the pyproject.toml project-name as deployment name prefix.",
         ),
-        project_name_override=typer.confirm(
+        project_name_override=typer.prompt(
             "Override deployment name prefix if not empty",
+            default="",
         ),
-        docker=DockerConfiguration(
+        docker_config=DockerConfiguration(
             docker_root=typer.prompt("Path of docker scope", default="."),
             dockerfile=typer.prompt("Path of dockerfile", default="./Dockerfile"),
             image_prefix=typer.prompt("Prefix for container image to use"),
@@ -156,7 +158,8 @@ def init_config(
                 "Whether to use az cli to login to container registry with podman, and helm if oci charts are used.",
             ),
         ),
-        kubernetes=KubernetesConfiguration(
+        helm_config=HelmConfiguration(),
+        kubernetes_config=KubernetesConfiguration(
             context=typer.prompt("Kubernetes context of the cluster to use for api calls"),
             namespace=typer.prompt("Namespace of kubernetes deployment"),
             node=typer.prompt("Kubernetes node for user-code pod"),
@@ -173,7 +176,7 @@ def init_config(
                 ),
             ),
         ),
-        chart=DagsterUserCodeChartConfiguration(
+        dagster_chart_config=DagsterUserCodeChartConfiguration(
             deployments_configmap_name=typer.prompt(
                 "Configmap name to use for user_code_deployments",
                 default="dagster-user-deployments-values-yaml",
