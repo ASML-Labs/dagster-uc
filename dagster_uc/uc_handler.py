@@ -260,6 +260,7 @@ class DagsterUserCodeHandler:
                 deployment = Deployment.get(
                     deployment_name,
                     namespace=self.config.kubernetes_config.namespace,
+                    api=self.api,
                 )
 
                 reload_patch = {
