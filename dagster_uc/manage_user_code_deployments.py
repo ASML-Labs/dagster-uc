@@ -677,9 +677,7 @@ def deployment_deploy(
                 deployment_name,
                 config.environment,
             )
-            # TODO(ion): make this into a single operation (replace)
-            handler.remove_user_deployment_from_configmap(deployment_name)
-            handler.add_user_deployment_to_configmap(
+            handler.upsert_user_deployment_in_configmap(
                 handler.gen_new_deployment_yaml(
                     deployment_name,
                     image_prefix=handler.config.docker_config.image_prefix,
