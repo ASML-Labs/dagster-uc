@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import os
+import posixpath
 import pprint
 import re
 import subprocess
@@ -334,7 +334,7 @@ def build_push_container(
         config.docker_config.container_registry,
         image_name=deployment_name
         if not image_prefix
-        else os.path.join(image_prefix, deployment_name),
+        else posixpath.join(image_prefix, deployment_name),
         dockerfile=config.docker_config.dockerfile,
         use_sudo=use_sudo,
         tag=tag,
@@ -347,7 +347,7 @@ def build_push_container(
 
     # Build template variables for hook scripts
     image_name = (
-        deployment_name if not image_prefix else os.path.join(image_prefix, deployment_name)
+        deployment_name if not image_prefix else posixpath.join(image_prefix, deployment_name)
     )
     full_image = f"{config.docker_config.container_registry}/{image_name}:{tag}"
 
@@ -640,7 +640,7 @@ def deployment_deploy(
         new_tag = gen_tag(
             deployment_name
             if not config.docker_config.image_prefix
-            else os.path.join(config.docker_config.image_prefix, deployment_name),
+            else posixpath.join(config.docker_config.image_prefix, deployment_name),
             config.docker_config.container_registry,
             config.dagster_version,
             config.docker_config.use_az_login,
