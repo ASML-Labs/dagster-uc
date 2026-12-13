@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
+import posixpath
 import re
 import subprocess
 from collections.abc import Callable
@@ -221,7 +221,7 @@ class DagsterUserCodeHandler:
         else:
             chart = loop.run_until_complete(
                 helm_client.get_chart(
-                    chart_ref=os.path.join(
+                    chart_ref=posixpath.join(
                         f"oci://{self.config.docker_config.deployment_container_registry}",
                         self.config.docker_config.container_registry_chart_path,
                     ),
@@ -286,15 +286,13 @@ class DagsterUserCodeHandler:
         """This function generates yaml for a single user-code deployment, which is to be part of the 'deployments' array in the
         values.yaml for dagster's user-code deployments chart.
         """
-        import os
-
         deployment_container_registry = self.config.docker_config.deployment_container_registry
         if deployment_container_registry is None:
             raise ValueError("Deployment container registry was not set")
         deployment = {
             "name": name,
             "image": {
-                "repository": os.path.join(
+                "repository": posixpath.join(
                     deployment_container_registry,
                     image_prefix or "",
                     name,
@@ -304,7 +302,7 @@ class DagsterUserCodeHandler:
             },
             "dagsterApiGrpcArgs": [
                 "-f",
-                os.path.join(self.config.docker_config.docker_root, self.config.code_path),
+                posixpath.join(self.config.docker_config.docker_root, self.config.code_path),
             ],
             "port": 3030,
             "includeConfigInLaunchedRuns": {

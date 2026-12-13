@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -76,7 +77,7 @@ def gen_tag(
         login_registry(container_registry, use_sudo=use_sudo)
 
     res = run_cli_command(
-        f"{'sudo ' if use_sudo else ''}{BuildTool.podman.value} search {os.path.join(container_registry, deployment_name)} --list-tags --format {{{{.Tag}}}} --limit 9999999",
+        f"{'sudo ' if use_sudo else ''}{BuildTool.podman.value} search {posixpath.join(container_registry, deployment_name)} --list-tags --format {{{{.Tag}}}} --limit 9999999",
         ignore_failures=True,
         capture_output=True,
         timeout=15,
@@ -196,7 +197,7 @@ def build_and_push(
         "-f",
         os.path.join(os.getcwd(), dockerfile),
         "-t",
-        os.path.join(image_registry, f"{image_name}:{tag}"),
+        posixpath.join(image_registry, f"{image_name}:{tag}"),
         "--build-arg=BRANCH_NAME=" + branch_name,
     ]
     if build_format == "docker":
@@ -215,7 +216,7 @@ def build_and_push(
         login_registry(image_registry=image_registry, use_sudo=use_sudo)
 
     typer.echo("Pushing image...")
-    cmd = [BuildTool.podman.value, "push", os.path.join(image_registry, f"{image_name}:{tag}")]
+    cmd = [BuildTool.podman.value, "push", posixpath.join(image_registry, f"{image_name}:{tag}")]
     if use_sudo:
         cmd = ["sudo"] + cmd
     exception_on_failed_subprocess(subprocess.run(cmd, capture_output=False))
