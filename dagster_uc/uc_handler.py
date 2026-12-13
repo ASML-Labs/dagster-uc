@@ -184,7 +184,7 @@ class DagsterUserCodeHandler:
         from pytz import timezone
 
         from dagster_uc._helm import Client
-        from dagster_uc._helm.models import Release, ReleaseRevisionStatus
+        from dagster_uc._helm.models import ReleaseRevisionStatus
 
         tz = timezone("Europe/Amsterdam")
 
@@ -251,8 +251,7 @@ class DagsterUserCodeHandler:
                 "Dagster-usercode helm release install or upgrade failed, rolling back now..",
             )
 
-            release = Release(name=RELEASE_NAME, namespace=self.config.kubernetes_config.namespace)
-            loop.run_until_complete(release.rollback())
+            loop.run_until_complete(installed.release.rollback())
             raise Exception("Helm user-code deployment failed, had to rollback.")
 
         if reload_dagster:
