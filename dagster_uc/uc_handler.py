@@ -195,8 +195,6 @@ class DagsterUserCodeHandler:
         )
         self.update_dagster_workspace_yaml()
 
-        loop = asyncio.new_event_loop()
-
         if (
             self.config.docker_config.use_az_login
             and self.config.docker_config.container_registry_chart_path is not None
@@ -208,19 +206,17 @@ class DagsterUserCodeHandler:
         RELEASE_NAME = self.config.dagster_chart_config.release_name  # noqa
         helm_client = Client(kubecontext=self.config.kubernetes_config.context)
 
-        if self.config.docker_config.container_registry_chart_path is None:
-            chart = loop.run_until_complete(
-                helm_client.get_chart(
+        async def _deploy_helm_release() -> None:
+            if self.config.docker_config.container_registry_chart_path is None:
+                chart = await helm_client.get_chart(
                     chart_ref="dagster-user-deployments",
                     repo="https://dagster-io.github.io/helm",
                     version=self.config.dagster_version
                     if not self.config.use_latest_chart_version
                     else None,
-                ),
-            )
-        else:
-            chart = loop.run_until_complete(
-                helm_client.get_chart(
+                )
+            else:
+                chart = await helm_client.get_chart(
                     chart_ref=posixpath.join(
                         f"oci://{self.config.docker_config.deployment_container_registry}",
                         self.config.docker_config.container_registry_chart_path,
@@ -228,14 +224,12 @@ class DagsterUserCodeHandler:
                     version=self.config.dagster_version
                     if not self.config.use_latest_chart_version
                     else None,
-                ),
+                )
+            logger.info(
+                "Upgrading helm release '%s'...",
+                RELEASE_NAME,
             )
-        logger.info(
-            "Upgrading helm release '%s'...",
-            RELEASE_NAME,
-        )
-        installed = loop.run_until_complete(
-            helm_client.install_or_upgrade_release(
+            installed = await helm_client.install_or_upgrade_release(
                 RELEASE_NAME,
                 chart,
                 values_dict,
@@ -244,16 +238,20 @@ class DagsterUserCodeHandler:
                 wait=True,
                 disable_openapi_validation=self.config.helm_config.disable_openapi_validation,
                 skip_schema_validation=self.config.helm_config.skip_schema_validation,
-            ),
-        )
-        if installed.status == ReleaseRevisionStatus.FAILED:
-            logger.error(
-                "Dagster-usercode helm release install or upgrade failed, rolling back now..",
             )
+            if installed.status == ReleaseRevisionStatus.FAILED:
+                logger.error(
+                    "Dagster-usercode helm release install or upgrade failed, rolling back now..",
+                )
 
-            release = Release(name=RELEASE_NAME, namespace=self.config.kubernetes_config.namespace)
-            loop.run_until_complete(release.rollback())
-            raise Exception("Helm user-code deployment failed, had to rollback.")
+                release = Release(
+                    name=RELEASE_NAME,
+                    namespace=self.config.kubernetes_config.namespace,
+                )
+                await release.rollback()
+                raise Exception("Helm user-code deployment failed, had to rollback.")
+
+        asyncio.run(_deploy_helm_release())
 
         if reload_dagster:
             for deployment_name in ["dagster-daemon", "dagster-dagster-webserver"]:
