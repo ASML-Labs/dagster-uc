@@ -195,8 +195,6 @@ class DagsterUserCodeHandler:
         )
         self.update_dagster_workspace_yaml()
 
-        loop = asyncio.new_event_loop()
-
         if (
             self.config.docker_config.use_az_login
             and self.config.docker_config.container_registry_chart_path is not None
@@ -208,19 +206,17 @@ class DagsterUserCodeHandler:
         RELEASE_NAME = self.config.dagster_chart_config.release_name  # noqa
         helm_client = Client(kubecontext=self.config.kubernetes_config.context)
 
-        if self.config.docker_config.container_registry_chart_path is None:
-            chart = loop.run_until_complete(
-                helm_client.get_chart(
+        async def _deploy_helm_release() -> None:
+            if self.config.docker_config.container_registry_chart_path is None:
+                chart = await helm_client.get_chart(
                     chart_ref="dagster-user-deployments",
                     repo="https://dagster-io.github.io/helm",
                     version=self.config.dagster_version
                     if not self.config.use_latest_chart_version
                     else None,
-                ),
-            )
-        else:
-            chart = loop.run_until_complete(
-                helm_client.get_chart(
+                )
+            else:
+                chart = await helm_client.get_chart(
                     chart_ref=posixpath.join(
                         f"oci://{self.config.docker_config.deployment_container_registry}",
                         self.config.docker_config.container_registry_chart_path,
@@ -228,14 +224,12 @@ class DagsterUserCodeHandler:
                     version=self.config.dagster_version
                     if not self.config.use_latest_chart_version
                     else None,
-                ),
+                )
+            logger.info(
+                "Upgrading helm release '%s'...",
+                RELEASE_NAME,
             )
-        logger.info(
-            "Upgrading helm release '%s'...",
-            RELEASE_NAME,
-        )
-        installed = loop.run_until_complete(
-            helm_client.install_or_upgrade_release(
+            installed = await helm_client.install_or_upgrade_release(
                 RELEASE_NAME,
                 chart,
                 values_dict,
@@ -244,15 +238,20 @@ class DagsterUserCodeHandler:
                 wait=True,
                 disable_openapi_validation=self.config.helm_config.disable_openapi_validation,
                 skip_schema_validation=self.config.helm_config.skip_schema_validation,
-            ),
-        )
-        if installed.status == ReleaseRevisionStatus.FAILED:
-            logger.error(
-                "Dagster-usercode helm release install or upgrade failed, rolling back now..",
             )
+            if installed.status == ReleaseRevisionStatus.FAILED:
+                logger.error(
+                    "Dagster-usercode helm release install or upgrade failed, rolling back now..",
+                )
 
-            loop.run_until_complete(installed.release.rollback())
-            raise Exception("Helm user-code deployment failed, had to rollback.")
+                release = Release(
+                    name=RELEASE_NAME,
+                    namespace=self.config.kubernetes_config.namespace,
+                )
+                await release.rollback()
+                raise Exception("Helm user-code deployment failed, had to rollback.")
+
+        asyncio.run(_deploy_helm_release())
 
         if reload_dagster:
             for deployment_name in ["dagster-daemon", "dagster-dagster-webserver"]:
@@ -383,6 +382,20 @@ class DagsterUserCodeHandler:
 
         def modify_func(current_deployments: list[dict]) -> list[dict]:
             return current_deployments + [new_deployment]
+
+        self._modify_user_deployments(modify_func)
+
+    def upsert_user_deployment_in_configmap(
+        self,
+        new_deployment: dict,
+    ) -> None:
+        """Replaces an existing user-code deployment in the values.yaml configmap or appends it if absent,
+        in a single atomic ConfigMap update.
+        """
+
+        def modify_func(current_deployments: list[dict]) -> list[dict]:
+            filtered = [d for d in current_deployments if d["name"] != new_deployment["name"]]
+            return filtered + [new_deployment]
 
         self._modify_user_deployments(modify_func)
 
@@ -542,8 +555,15 @@ class DagsterUserCodeHandler:
         )
         return len(running_pods) > 0
 
+    @staticmethod
+    def _is_conflict_error(exc: kr8s.ServerError) -> bool:
+        """Return True if a Kubernetes ServerError represents an HTTP 409 Conflict."""
+        if exc.response is not None and exc.response.status_code == 409:
+            return True
+        return isinstance(exc.status, dict) and exc.status.get("code") == 409
+
     def acquire_semaphore(self, reset_lock: bool = False, name: str | None = None) -> bool:
-        """Acquires a semaphore by creating a configmap"""
+        """Acquires a semaphore by creating or atomically patching a configmap."""
         if reset_lock:
             try:
                 semaphore = ConfigMap.get(
@@ -563,34 +583,52 @@ class DagsterUserCodeHandler:
             )
             if semaphore.data.get("locked") == "true":
                 return False
-            else:
-                semaphore.patch({"data": {"locked": "true", "locker": name}})
+            patch_body: dict = {"data": {"locked": "true", "locker": name}}
+            resource_version = semaphore.metadata.get("resourceVersion")
+            if resource_version is not None:
+                patch_body["metadata"] = {"resourceVersion": resource_version}
+            try:
+                semaphore.patch(patch_body)
                 return True
+            except kr8s.NotFoundError:
+                return False
+            except kr8s.ServerError as exc:
+                if self._is_conflict_error(exc):
+                    return False
+                raise
         except kr8s.NotFoundError:
             # Create semaphore if it does not exist
-            semaphore = ConfigMap(
-                {
-                    "metadata": {
-                        "name": self.config.dagster_chart_config.deployment_semaphore_name,
-                        "namespace": self.config.kubernetes_config.namespace,
+            try:
+                ConfigMap(
+                    {
+                        "metadata": {
+                            "name": self.config.dagster_chart_config.deployment_semaphore_name,
+                            "namespace": self.config.kubernetes_config.namespace,
+                        },
+                        "data": {"locked": "true", "locker": name},
                     },
-                    "data": {"locked": "true", "locker": name},
-                },
-                api=self.api,
-            ).create()
-            return True
+                    api=self.api,
+                ).create()
+                return True
+            except kr8s.ServerError as exc:
+                if self._is_conflict_error(exc):
+                    return False
+                raise
 
     def acquire_semaphore_locker(self) -> str:
         """Acquire which deployment locked a semaphore"""
-        semaphore = ConfigMap.get(
-            self.config.dagster_chart_config.deployment_semaphore_name,
-            namespace=self.config.kubernetes_config.namespace,
-            api=self.api,
-        )
-        if semaphore.data.get("locker") is not None:
-            return semaphore.data.get("locker")
-        else:
+        try:
+            semaphore = ConfigMap.get(
+                self.config.dagster_chart_config.deployment_semaphore_name,
+                namespace=self.config.kubernetes_config.namespace,
+                api=self.api,
+            )
+        except kr8s.NotFoundError:
             return "Unknown Locking Deployment"
+        locker = semaphore.data.get("locker")
+        if locker is not None:
+            return locker
+        return "Unknown Locking Deployment"
 
     def release_semaphore(self) -> None:
         """Releases the semaphore lock"""

@@ -514,6 +514,34 @@ def check_deployment(
                     break
 
 
+def _wait_for_code_pods(
+    deployment_name: str,
+    namespace: str,
+    timeout: int,
+    poll_interval: int = 2,
+) -> list[Pod]:
+    """Poll until at least one pod for the deployment appears or the timeout expires."""
+    deadline = time.monotonic() + timeout
+    while True:
+        code_pods = [
+            cast(Pod, pod)
+            for pod in handler.api.get(
+                Pod,
+                label_selector=f"deployment={deployment_name}",
+                namespace=namespace,
+            )
+        ]
+        if code_pods:
+            return code_pods
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Timed out after {timeout}s waiting for pods of deployment '{deployment_name}' "
+                f"in namespace '{namespace}'.",
+            )
+        time.sleep(min(poll_interval, remaining))
+
+
 @deployment_app.command(
     name="deploy",
     help="Deploys the currently checked out git branch as a user code deployment",
@@ -674,15 +702,14 @@ def deployment_deploy(
                 ),
             )
             handler.deploy_to_k8s()
+            full_redeploy_done = True
         else:
             logger.info(
                 "Deployment with name '%s' exists in '%s'. Updating deployment in configmap",
                 deployment_name,
                 config.environment,
             )
-            # TODO(ion): make this into a single operation (replace)
-            handler.remove_user_deployment_from_configmap(deployment_name)
-            handler.add_user_deployment_to_configmap(
+            handler.upsert_user_deployment_in_configmap(
                 handler.gen_new_deployment_yaml(
                     deployment_name,
                     image_prefix=handler.config.docker_config.image_prefix,
@@ -691,11 +718,13 @@ def deployment_deploy(
             )
             if config.cicd or force:
                 handler.deploy_to_k8s()
+                full_redeploy_done = True
             elif not handler.check_if_code_pod_exists(label=deployment_name):
                 logger.info(
                     "Code deployment present in configmap but pod not found, triggering full deploy...",
                 )
                 handler.deploy_to_k8s()  # Something went wrong - redeploy yamls and reload webserver
+                full_redeploy_done = True
             else:
                 logger.info(
                     "Code deployment present in configmap and pod found...",
@@ -710,19 +739,11 @@ def deployment_deploy(
     time.sleep(5)
     timeout = 40 if not full_redeploy_done else 240
 
-    while True:
-        code_pods = list(
-            handler.api.get(
-                Pod,
-                label_selector=f"deployment={deployment_name}",
-                namespace=config.kubernetes_config.namespace,
-            ),
-        )
-        if len(code_pods) == 0:
-            time.sleep(2)
-            continue
-        else:
-            break
+    code_pods = _wait_for_code_pods(
+        deployment_name=deployment_name,
+        namespace=config.kubernetes_config.namespace,
+        timeout=timeout,
+    )
 
     with contextlib.suppress(Exception):
         for code_pod in code_pods:
