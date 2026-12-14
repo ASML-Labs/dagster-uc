@@ -7,7 +7,9 @@ import posixpath
 import pprint
 import re
 import subprocess
+import sys
 import time
+from collections.abc import Sequence
 from typing import Annotated, cast
 
 import kr8s
@@ -249,25 +251,30 @@ def run_hook_script(
 
     Returns True if the script ran successfully, False otherwise.
     """
-    if not hook.script:
-        logger.debug("No hook script configured, skipping.")
+    if not hook.script and not hook.executable:
+        logger.warning("Empty hook entry (neither script nor executable configured), skipping.")
         return True
 
     template_vars = template_vars or {}
 
-    # Apply hook template substitution to script path and args
-    script = render_hook_template(hook.script, template_vars)
+    # Apply hook template substitution to executable, script path, and args
+    executable = render_hook_template(hook.executable, template_vars) if hook.executable else None
+    script = render_hook_template(hook.script, template_vars) if hook.script else ""
     logger.info("Hook args: %s", hook.args)
     args = [render_hook_template(arg, template_vars) for arg in hook.args]
 
-    logger.info(
-        "Running hook script: %s with args: %s",
-        script,
-        args,
-    )
+    if executable and script:
+        cmd = [executable, script] + args
+    elif executable:
+        cmd = [executable] + args
+    elif script.lower().endswith(".py"):
+        cmd = [sys.executable, script] + args
+    else:
+        cmd = [script] + args
+
+    logger.info("Running hook command: %s", cmd)
 
     try:
-        cmd = ["python3", script] + args
         result = subprocess.run(
             cmd,
             check=True,
@@ -295,16 +302,50 @@ def run_hook_script(
         return False
 
 
+def _build_hook_template_vars(
+    deployment_name: str,
+    branch_name: str,
+    config: DagsterUserCodeConfiguration,
+    tag: str,
+) -> dict[str, str]:
+    """Build runtime template variables for deployment hook scripts."""
+    image_prefix = config.docker_config.image_prefix
+    image_name = (
+        deployment_name if not image_prefix else posixpath.join(image_prefix, deployment_name)
+    )
+    full_image = posixpath.join(config.docker_config.container_registry, f"{image_name}:{tag}")
+    return {
+        "image_name": image_name,
+        "image_tag": tag,
+        "full_image": full_image,
+        "deployment_name": deployment_name,
+        "branch_name": branch_name,
+        "registry": config.docker_config.container_registry,
+        "environment": config.environment,
+    }
+
+
 def run_hook_scripts(
-    hooks: list[HookScript],
+    hooks: Sequence[HookScript],
     template_vars: dict[str, str] | None = None,
+    *,
+    skip_build: bool = False,
 ) -> bool:
     """Run multiple hook scripts in order.
 
     Supports hook template variables using {{ variable_name }} syntax.
 
-    Returns True if all scripts ran successfully, False if any failed.
-    Stops at the first failure.
+    Args:
+        hooks: Hook scripts to execute.
+        template_vars: Runtime template variables for placeholder substitution.
+        skip_build: If True, skip hooks configured with ``build_required=True``.
+
+    Returns:
+        True if all executed scripts ran successfully, False if any failed.
+
+    Raises:
+        RuntimeError: If a hook configured with ``required=True`` fails.
+        ValueError: If a hook configured with ``required=True`` has invalid template placeholders.
     """
     if not hooks:
         logger.debug("No hook scripts configured, skipping.")
@@ -312,9 +353,33 @@ def run_hook_scripts(
 
     all_success = True
     for hook in hooks:
-        if not run_hook_script(hook, template_vars):
+        hook_label = hook.script or hook.executable or "<empty>"
+        if skip_build and hook.build_required:
+            logger.info(
+                "Skipping hook %s because --skip-build is set and build_required=True.",
+                hook_label,
+            )
+            continue
+        try:
+            succeeded = run_hook_script(hook, template_vars)
+        except ValueError as exc:
+            if hook.required:
+                raise
             all_success = False
-            break
+            logger.error(
+                "Optional hook %s failed template rendering (required=False): %s; continuing.",
+                hook_label,
+                exc,
+            )
+            continue
+        if not succeeded:
+            all_success = False
+            if hook.required:
+                raise RuntimeError(f"Required hook script failed: {hook_label}")
+            logger.warning(
+                "Optional hook %s failed (required=False); continuing.",
+                hook_label,
+            )
 
     return all_success
 
@@ -344,27 +409,6 @@ def build_push_container(
         build_args=config.docker_config.docker_build_args,
         build_format=config.docker_config.build_format,
     )
-
-    # Build template variables for hook scripts
-    image_name = (
-        deployment_name if not image_prefix else posixpath.join(image_prefix, deployment_name)
-    )
-    full_image = f"{config.docker_config.container_registry}/{image_name}:{tag}"
-
-    template_vars = {
-        "image_name": image_name,
-        "image_tag": tag,
-        "full_image": full_image,
-        "deployment_name": deployment_name,
-        "branch_name": branch_name,
-        "registry": config.docker_config.container_registry,
-        "environment": config.environment,
-    }
-
-    # Run pre-deployment hooks after build and push
-    if config.hooks.pre_deployment:
-        logger.info("Running pre-deployment hooks...")
-        run_hook_scripts(config.hooks.pre_deployment, template_vars)
 
 
 @deployment_app.command(
@@ -677,6 +721,13 @@ def deployment_deploy(
 
         typer.echo(f"Deploying deployment \033[1m'{deployment_name}:{new_tag}'\033[0m")
 
+        hook_template_vars = _build_hook_template_vars(
+            deployment_name=deployment_name,
+            branch_name=branch_name,
+            config=config,
+            tag=new_tag,
+        )
+
         full_redeploy_done = False
         if not skip_build:
             build_push_container(
@@ -686,6 +737,14 @@ def deployment_deploy(
                 config=config,
                 use_sudo=use_sudo,
                 tag=new_tag,
+            )
+
+        if config.hooks.pre_deployment:
+            logger.info("Running pre-deployment hooks...")
+            run_hook_scripts(
+                config.hooks.pre_deployment,
+                hook_template_vars,
+                skip_build=skip_build,
             )
 
         if not handler._check_deployment_exists(deployment_name):
@@ -749,6 +808,14 @@ def deployment_deploy(
         for code_pod in code_pods:
             code_pod.wait("condition=Ready", timeout=timeout)  # type: ignore
     check_deployment(deployment_name)
+
+    if config.hooks.post_deployment:
+        logger.info("Running post-deployment hooks...")
+        run_hook_scripts(
+            config.hooks.post_deployment,
+            hook_template_vars,
+            skip_build=skip_build,
+        )
 
 
 if __name__ == "__main__":

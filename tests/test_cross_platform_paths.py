@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import yaml
 
 from dagster_uc._helm.models import ReleaseRevisionStatus
-from dagster_uc.config import HookScript, load_config
-from dagster_uc.manage_user_code_deployments import build_push_container
+from dagster_uc.config import load_config
+from dagster_uc.manage_user_code_deployments import _build_hook_template_vars, build_push_container
 from dagster_uc.uc_handler import DagsterUserCodeHandler
 from dagster_uc.utils import build_and_push, gen_tag
 
@@ -112,14 +112,12 @@ def test_build_and_push_uses_posix_image_refs(tmp_path: Path) -> None:
 
 
 def test_build_push_container_uses_posix_image_name() -> None:
-    """Verify build_push_container passes forward-slash image_name to build_and_push and hooks."""
+    """Verify build_push_container and hook template vars use forward-slash image names."""
     config = load_config("dev", path="tests/config/.config_user_code_deployments.yaml")
-    config.hooks.pre_deployment = [HookScript(script="check.py", args=["{{ full_image }}"])]
 
     with (
         patch("dagster_uc.manage_user_code_deployments.handler", create=True) as mock_handler,
         patch("dagster_uc.manage_user_code_deployments.build_and_push") as mock_build_and_push,
-        patch("dagster_uc.manage_user_code_deployments.run_hook_scripts") as mock_run_hooks,
     ):
         build_push_container(
             deployment_name="my-proj--feat",
@@ -132,6 +130,12 @@ def test_build_push_container_uses_posix_image_name() -> None:
 
     mock_handler.update_dagster_workspace_yaml.assert_called_once()
     assert mock_build_and_push.call_args.kwargs["image_name"] == "example/my-proj--feat"
-    template_vars = mock_run_hooks.call_args.args[1]
+
+    template_vars = _build_hook_template_vars(
+        deployment_name="my-proj--feat",
+        branch_name="feat",
+        config=config,
+        tag="1.11.16-0",
+    )
     assert template_vars["image_name"] == "example/my-proj--feat"
     assert template_vars["full_image"] == "dagster-uc.dev.acr.io/example/my-proj--feat:1.11.16-0"
