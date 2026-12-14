@@ -182,14 +182,42 @@ class DagsterUserCodeChartConfiguration(BaseModel):
 class HookScript(BaseModel):
     """Configuration for a single hook script."""
 
-    script: str = Field(default="", description="Path to the Python script")
+    script: str = Field(default="", description="Path to the hook script or executable")
     args: list[str] = Field(default_factory=list, description="Arguments to pass to the script")
+    executable: str | None = Field(
+        default=None,
+        description=(
+            "Optional interpreter or runner executable (e.g. 'bash', 'cargo'). "
+            "When omitted, '.py' scripts run with sys.executable and other scripts/binaries run directly."
+        ),
+    )
+    required: bool = Field(
+        default=False,
+        description="Whether a failure in this hook aborts deployment.",
+    )
+    build_required: bool = Field(
+        default=False,
+        description="Whether this hook requires an image build and should be skipped when --skip-build is used.",
+    )
+
+
+class PreDeploymentHookScript(HookScript):
+    """Configuration for a pre-deployment hook script."""
+
+    required: bool = Field(
+        default=True,
+        description="Whether a failure in this hook aborts deployment.",
+    )
+    build_required: bool = Field(
+        default=True,
+        description="Whether this hook requires an image build and should be skipped when --skip-build is used.",
+    )
 
 
 class DeploymentHooks(BaseModel):
     """Configuration for pre and post deployment hooks."""
 
-    pre_deployment: list[HookScript] = Field(
+    pre_deployment: list[PreDeploymentHookScript] = Field(
         default_factory=list,
         description="List of pre-deployment hook scripts",
     )

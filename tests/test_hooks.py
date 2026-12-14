@@ -1,14 +1,18 @@
 """Tests for hook template variable substitution."""
 
+import subprocess
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dagster_uc.config import HookScript
+import dagster_uc.manage_user_code_deployments as cli
+from dagster_uc.config import DeploymentHooks, HookScript, PreDeploymentHookScript, load_config
 from dagster_uc.manage_user_code_deployments import (
     HOOK_TEMPLATE_PATTERN,
     render_hook_template,
     run_hook_script,
+    run_hook_scripts,
 )
 
 
@@ -435,3 +439,431 @@ class TestSubprocessArguments:
             assert "{{" not in call_args[0]  # Script path should not have placeholders
 
             assert result is True
+
+    def test_run_hook_script_uses_sys_executable(self):
+        """Test that .py hook scripts are executed with sys.executable by default."""
+        hook = HookScript(script="scripts/deploy.py", args=["--flag"])
+
+        with patch("dagster_uc.manage_user_code_deployments.subprocess.run") as mock_run:
+            mock_result = MagicMock()
+            mock_result.stdout = ""
+            mock_result.stderr = ""
+            mock_result.returncode = 0
+            mock_run.return_value = mock_result
+
+            result = run_hook_script(hook, {})
+
+            assert result is True
+            call_args = mock_run.call_args[0][0]
+            assert call_args == [sys.executable, "scripts/deploy.py", "--flag"]
+
+    def test_run_hook_script_runs_non_python_binary_directly(self):
+        """Test that non-.py hooks (e.g. compiled Rust binaries) run directly when executable is omitted."""
+        hook = HookScript(script="./target/release/promote-image", args=["--tag", "1.0"])
+
+        with patch("dagster_uc.manage_user_code_deployments.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(stdout="", stderr="", returncode=0)
+
+            result = run_hook_script(hook, {})
+
+            assert result is True
+            assert mock_run.call_args[0][0] == [
+                "./target/release/promote-image",
+                "--tag",
+                "1.0",
+            ]
+
+    def test_run_hook_script_uses_explicit_executable(self):
+        """Test that an explicit executable (e.g. bash, cargo) is prepended to the command."""
+        hook = HookScript(executable="bash", script="scripts/promote.sh", args=["--env", "dev"])
+
+        with patch("dagster_uc.manage_user_code_deployments.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(stdout="", stderr="", returncode=0)
+
+            result = run_hook_script(hook, {})
+
+            assert result is True
+            assert mock_run.call_args[0][0] == ["bash", "scripts/promote.sh", "--env", "dev"]
+
+    def test_run_hook_script_executable_without_script_runs_command(self):
+        """Test that executable without script (e.g. cargo run) runs instead of silently skipping."""
+        hook = HookScript(
+            executable="cargo",
+            args=["run", "--bin", "promote", "--", "{{ environment }}"],
+        )
+
+        with patch("dagster_uc.manage_user_code_deployments.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(stdout="", stderr="", returncode=0)
+
+            result = run_hook_script(hook, {"environment": "dev"})
+
+            assert result is True
+            mock_run.assert_called_once()
+            assert mock_run.call_args[0][0] == ["cargo", "run", "--bin", "promote", "--", "dev"]
+
+    def test_run_hook_script_renders_template_in_executable(self):
+        """Test that hook.executable supports template variable substitution."""
+        hook = HookScript(
+            executable="tools/{{ environment }}/runner",
+            script="scripts/check.sh",
+            args=[],
+        )
+
+        with patch("dagster_uc.manage_user_code_deployments.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(stdout="", stderr="", returncode=0)
+
+            result = run_hook_script(hook, {"environment": "prod"})
+
+            assert result is True
+            assert mock_run.call_args[0][0] == ["tools/prod/runner", "scripts/check.sh"]
+
+    def test_run_hook_script_empty_hook_warns_and_skips(self, caplog: pytest.LogCaptureFixture):
+        """Test that an empty HookScript (no script or executable) logs a warning and skips."""
+        hook = HookScript()
+
+        with (
+            patch("dagster_uc.manage_user_code_deployments.subprocess.run") as mock_run,
+            caplog.at_level("WARNING"),
+        ):
+            result = run_hook_script(hook, {})
+
+        assert result is True
+        mock_run.assert_not_called()
+        assert "Empty hook entry" in caplog.text
+
+
+class TestHookScriptConfig:
+    """Tests for HookScript and PreDeploymentHookScript configuration fields."""
+
+    def test_hook_script_defaults_optional_and_no_build_required(self):
+        """Test that HookScript (post-deployment) defaults required and build_required to False."""
+        hook = HookScript(script="scripts/notify.py")
+        assert hook.executable is None
+        assert hook.required is False
+        assert hook.build_required is False
+
+    def test_pre_deployment_hook_defaults_required_and_build_required_true(self):
+        """Test that PreDeploymentHookScript defaults required and build_required to True."""
+        hook = PreDeploymentHookScript(script="scripts/check.py")
+        assert hook.executable is None
+        assert hook.required is True
+        assert hook.build_required is True
+
+    def test_pre_deployment_hook_overrides_false(self):
+        """Test that required and build_required can be overridden to False."""
+        hook = PreDeploymentHookScript(
+            script="scripts/check.py",
+            executable="python3",
+            required=False,
+            build_required=False,
+        )
+        assert hook.executable == "python3"
+        assert hook.required is False
+        assert hook.build_required is False
+
+    def test_deployment_hooks_model_validate_asymmetric_defaults(self):
+        """Test that raw dict/YAML deserialization applies distinct pre vs post defaults."""
+        hooks = DeploymentHooks.model_validate(
+            {
+                "pre_deployment": [{"script": "scripts/pre.py"}],
+                "post_deployment": [{"script": "scripts/post.py"}],
+            },
+        )
+        assert hooks.pre_deployment[0].required is True
+        assert hooks.pre_deployment[0].build_required is True
+        assert hooks.post_deployment[0].required is False
+        assert hooks.post_deployment[0].build_required is False
+
+
+class TestRunHookScriptsOptions:
+    """Tests for required and build_required behavior in run_hook_scripts."""
+
+    def test_required_hook_failure_raises_and_stops_later_hooks(self):
+        """Test that a failing required hook raises RuntimeError and stops later hooks."""
+        hooks = [
+            PreDeploymentHookScript(script="scripts/first.py", required=True),
+            PreDeploymentHookScript(script="scripts/second.py", required=True),
+        ]
+        failed_exc = subprocess.CalledProcessError(returncode=1, cmd=["python", "scripts/first.py"])
+
+        with (
+            patch(
+                "dagster_uc.manage_user_code_deployments.subprocess.run",
+                side_effect=failed_exc,
+            ) as mock_run,
+            pytest.raises(RuntimeError, match="scripts/first.py"),
+        ):
+            run_hook_scripts(hooks, {})
+
+        assert mock_run.call_count == 1
+
+    def test_optional_hook_failure_continues_to_subsequent_hooks(self):
+        """Test that a failing hook with required=False logs and continues to subsequent hooks."""
+        hooks = [
+            PreDeploymentHookScript(script="scripts/optional.py", required=False),
+            PreDeploymentHookScript(script="scripts/next.py", required=True),
+        ]
+        failed_exc = subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["python", "scripts/optional.py"],
+        )
+        ok_result = MagicMock(stdout="", stderr="", returncode=0)
+
+        with patch(
+            "dagster_uc.manage_user_code_deployments.subprocess.run",
+            side_effect=[failed_exc, ok_result],
+        ) as mock_run:
+            result = run_hook_scripts(hooks, {})
+
+        assert mock_run.call_count == 2
+        assert result is False
+
+    def test_post_deployment_default_hook_does_not_raise_on_failure(self):
+        """Test that a default HookScript (required=False) does not raise on failure."""
+        hooks = [HookScript(script="scripts/notify.py")]
+        failed_exc = subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["python", "scripts/notify.py"],
+        )
+
+        with patch(
+            "dagster_uc.manage_user_code_deployments.subprocess.run",
+            side_effect=failed_exc,
+        ):
+            result = run_hook_scripts(hooks, {})
+
+        assert result is False
+
+    def test_skip_build_skips_build_required_hooks_only(self):
+        """Test that skip_build=True skips build_required=True hooks and runs build_required=False hooks."""
+        hooks = [
+            PreDeploymentHookScript(script="scripts/promote_image.py", build_required=True),
+            PreDeploymentHookScript(script="scripts/validate_cluster.py", build_required=False),
+        ]
+        ok_result = MagicMock(stdout="", stderr="", returncode=0)
+
+        with patch(
+            "dagster_uc.manage_user_code_deployments.subprocess.run",
+            return_value=ok_result,
+        ) as mock_run:
+            result = run_hook_scripts(hooks, {}, skip_build=True)
+
+        assert result is True
+        mock_run.assert_called_once()
+        assert mock_run.call_args[0][0][1] == "scripts/validate_cluster.py"
+
+    def test_template_value_error_in_optional_hook_does_not_raise(self):
+        """Test that unknown template variable in required=False hook logs and continues."""
+        hooks = [
+            HookScript(script="scripts/notify.py", args=["{{ typo_var }}"], required=False),
+            HookScript(script="scripts/after.py", required=False),
+        ]
+        ok_result = MagicMock(stdout="", stderr="", returncode=0)
+
+        with patch(
+            "dagster_uc.manage_user_code_deployments.subprocess.run",
+            return_value=ok_result,
+        ) as mock_run:
+            result = run_hook_scripts(hooks, {"environment": "dev"})
+
+        assert result is False
+        mock_run.assert_called_once()
+        assert mock_run.call_args[0][0][1] == "scripts/after.py"
+
+    def test_template_value_error_in_required_hook_raises(self):
+        """Test that unknown template variable in required=True hook raises ValueError."""
+        hooks = [PreDeploymentHookScript(script="scripts/gate.py", args=["{{ typo_var }}"])]
+
+        with pytest.raises(ValueError, match="typo_var"):
+            run_hook_scripts(hooks, {"environment": "dev"})
+
+
+class TestDeploymentDeployHooks:
+    """Tests for pre-deployment and post-deployment hook orchestration in deployment_deploy."""
+
+    def _run_deploy(
+        self,
+        *,
+        pre_hooks: list[PreDeploymentHookScript] | None = None,
+        post_hooks: list[HookScript] | None = None,
+        skip_build: bool = False,
+        subprocess_side_effect: Exception | None = None,
+    ) -> tuple[MagicMock, MagicMock, MagicMock, MagicMock]:
+        config = load_config("dev", path="tests/config/.config_user_code_deployments.yaml")
+        config.hooks.pre_deployment = pre_hooks or []
+        config.hooks.post_deployment = post_hooks or []
+
+        mock_handler = MagicMock()
+        mock_handler.config = config
+        mock_handler.acquire_semaphore.return_value = True
+        mock_handler._check_deployment_exists.return_value = False
+        mock_pod = MagicMock()
+
+        ok_result = MagicMock(stdout="", stderr="", returncode=0)
+
+        with (
+            patch.object(cli, "config", config, create=True),
+            patch.object(cli, "handler", mock_handler, create=True),
+            patch.object(cli, "gen_tag", return_value="1.11.16-0"),
+            patch.object(cli, "build_push_container") as mock_build_push,
+            patch.object(cli, "_wait_for_code_pods", return_value=[mock_pod]),
+            patch.object(cli, "check_deployment") as mock_check,
+            patch.object(cli.time, "sleep"),
+            patch(
+                "dagster_uc.manage_user_code_deployments.subprocess.run",
+                side_effect=subprocess_side_effect,
+                return_value=ok_result,
+            ) as mock_run,
+        ):
+            cli.deployment_deploy(
+                force=False,
+                skip_build=skip_build,
+                deployment_name_suffix="",
+                deployment_name="my-deploy",
+                reset_lock=False,
+                use_sudo=False,
+                ignore_check=True,
+                extra_env_args=None,
+                extra_build_args=None,
+            )
+            return mock_handler, mock_build_push, mock_check, mock_run
+
+    def test_required_pre_hook_failure_aborts_deploy_and_releases_semaphore(self):
+        """Test that a failing required pre-deployment hook aborts before K8s deploy and releases lock."""
+        config = load_config("dev", path="tests/config/.config_user_code_deployments.yaml")
+        config.hooks.pre_deployment = [PreDeploymentHookScript(script="scripts/gate.py")]
+
+        mock_handler = MagicMock()
+        mock_handler.config = config
+        mock_handler.acquire_semaphore.return_value = True
+        failed_exc = subprocess.CalledProcessError(returncode=1, cmd=["python", "scripts/gate.py"])
+
+        with (
+            patch.object(cli, "config", config, create=True),
+            patch.object(cli, "handler", mock_handler, create=True),
+            patch.object(cli, "gen_tag", return_value="1.11.16-0"),
+            patch.object(cli, "build_push_container"),
+            patch.object(cli, "_wait_for_code_pods", return_value=[MagicMock()]),
+            patch.object(cli, "check_deployment"),
+            patch.object(cli.time, "sleep"),
+            patch("dagster_uc.manage_user_code_deployments.subprocess.run", side_effect=failed_exc),
+            pytest.raises(RuntimeError, match="scripts/gate.py"),
+        ):
+            cli.deployment_deploy(
+                force=False,
+                skip_build=False,
+                deployment_name_suffix="",
+                deployment_name="my-deploy",
+                reset_lock=False,
+                use_sudo=False,
+                ignore_check=True,
+                extra_env_args=None,
+                extra_build_args=None,
+            )
+
+        mock_handler.deploy_to_k8s.assert_not_called()
+        mock_handler.release_semaphore.assert_called_once()
+
+    def test_optional_pre_hook_failure_allows_deploy_to_continue(self):
+        """Test that a failing pre-deployment hook with required=False does not block deployment."""
+        failed_exc = subprocess.CalledProcessError(returncode=1, cmd=["python", "scripts/opt.py"])
+        mock_handler, _, _, _ = self._run_deploy(
+            pre_hooks=[PreDeploymentHookScript(script="scripts/opt.py", required=False)],
+            subprocess_side_effect=failed_exc,
+        )
+        mock_handler.deploy_to_k8s.assert_called_once()
+
+    def test_skip_build_runs_only_non_build_required_pre_hooks(self):
+        """Test that --skip-build skips build_required=True pre-hooks but runs build_required=False ones."""
+        _, mock_build_push, _, mock_run = self._run_deploy(
+            pre_hooks=[
+                PreDeploymentHookScript(script="scripts/copy_image.py", build_required=True),
+                PreDeploymentHookScript(script="scripts/always_run.py", build_required=False),
+            ],
+            skip_build=True,
+        )
+        mock_build_push.assert_not_called()
+        mock_run.assert_called_once()
+        assert mock_run.call_args[0][0][1] == "scripts/always_run.py"
+
+    def test_post_deployment_hooks_run_after_deploy_with_template_vars(self):
+        """Test that post-deployment hooks run after check_deployment with full runtime template vars."""
+        call_order: list[str] = []
+        config = load_config("dev", path="tests/config/.config_user_code_deployments.yaml")
+        config.hooks.post_deployment = [
+            HookScript(
+                script="scripts/notify.py",
+                args=["--deployment", "{{ deployment_name }}", "--image", "{{ full_image }}"],
+            ),
+        ]
+
+        mock_handler = MagicMock()
+        mock_handler.config = config
+        mock_handler.acquire_semaphore.return_value = True
+        mock_handler._check_deployment_exists.return_value = False
+        mock_handler.deploy_to_k8s.side_effect = lambda **_: call_order.append("deploy_to_k8s")
+        mock_handler.release_semaphore.side_effect = lambda: call_order.append("release_semaphore")
+        mock_pod = MagicMock()
+
+        def fake_check(_name: str) -> None:
+            call_order.append("check_deployment")
+
+        def fake_subprocess_run(cmd: list[str], **_kwargs: object) -> MagicMock:
+            call_order.append(f"hook:{cmd[1]}")
+            return MagicMock(stdout="", stderr="", returncode=0)
+
+        with (
+            patch.object(cli, "config", config, create=True),
+            patch.object(cli, "handler", mock_handler, create=True),
+            patch.object(cli, "gen_tag", return_value="1.11.16-0"),
+            patch.object(cli, "build_push_container"),
+            patch.object(cli, "_wait_for_code_pods", return_value=[mock_pod]),
+            patch.object(cli, "check_deployment", side_effect=fake_check),
+            patch.object(cli.time, "sleep"),
+            patch(
+                "dagster_uc.manage_user_code_deployments.subprocess.run",
+                side_effect=fake_subprocess_run,
+            ) as mock_run,
+        ):
+            cli.deployment_deploy(
+                force=False,
+                skip_build=True,
+                deployment_name_suffix="",
+                deployment_name="my-deploy",
+                reset_lock=False,
+                use_sudo=False,
+                ignore_check=True,
+                extra_env_args=None,
+                extra_build_args=None,
+            )
+
+        assert call_order == [
+            "deploy_to_k8s",
+            "release_semaphore",
+            "check_deployment",
+            "hook:scripts/notify.py",
+        ]
+        cmd = mock_run.call_args[0][0]
+        assert cmd == [
+            sys.executable,
+            "scripts/notify.py",
+            "--deployment",
+            "my-deploy",
+            "--image",
+            "dagster-uc.dev.acr.io/example/my-deploy:1.11.16-0",
+        ]
+
+    def test_post_deployment_hook_failure_does_not_fail_deploy_by_default(self):
+        """Test that a failing post-deployment hook does not raise by default (required=False)."""
+        failed_exc = subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["python", "scripts/notify.py"],
+        )
+        mock_handler, _, mock_check, mock_run = self._run_deploy(
+            post_hooks=[HookScript(script="scripts/notify.py")],
+            skip_build=True,
+            subprocess_side_effect=failed_exc,
+        )
+        mock_handler.deploy_to_k8s.assert_called_once()
+        mock_check.assert_called_once_with("my-deploy")
+        mock_run.assert_called_once()
