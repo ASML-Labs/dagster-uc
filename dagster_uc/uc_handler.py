@@ -244,11 +244,7 @@ class DagsterUserCodeHandler:
                     "Dagster-usercode helm release install or upgrade failed, rolling back now..",
                 )
 
-                release = Release(
-                    name=RELEASE_NAME,
-                    namespace=self.config.kubernetes_config.namespace,
-                )
-                await release.rollback()
+                await installed.release.rollback()
                 raise Exception("Helm user-code deployment failed, had to rollback.")
 
         asyncio.run(_deploy_helm_release())
