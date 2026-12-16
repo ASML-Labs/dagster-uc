@@ -61,7 +61,7 @@ def deep_merge(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
 
 
 class EnvParsedYamlConfigSettingsSource(YamlConfigSettingsSource):
-    """Yaml Settings Source that parses envVar references before loading. Also selects the env subset based one the environment.
+    """Yaml Settings Source that parses envVar references before loading. Also selects the env subset based on the environment.
     And merges the defaults in as well.
 
     ENV VARS need to be configured like this: ${ENV_VAR}
