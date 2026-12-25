@@ -5,7 +5,11 @@ import logging
 import posixpath
 import re
 import subprocess
-from collections.abc import Callable
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import NamedTuple
 
 import kr8s
@@ -40,6 +44,7 @@ class DagsterUserCodeHandler:
     def __init__(self, config: DagsterUserCodeConfiguration, kr8s_api: kr8s.Api) -> None:
         self.config = config
         self.api = kr8s_api
+        self._lock_id: str | None = None
 
     def _get_default_base_configmap(self) -> dict:
         from copy import deepcopy
@@ -395,6 +400,26 @@ class DagsterUserCodeHandler:
 
         self._modify_user_deployments(modify_func)
 
+    def replace_all_user_deployments_in_configmap(
+        self,
+        new_deployment: dict,
+    ) -> None:
+        """Replaces the entire deployments array in the values.yaml configmap with only new_deployment."""
+
+        def modify_func(current_deployments: list[dict]) -> list[dict]:
+            removed = [
+                d["name"] for d in current_deployments if d["name"] != new_deployment["name"]
+            ]
+            if removed:
+                logger.info(
+                    "Removing all other deployments from '%s': %s",
+                    self.config.environment,
+                    ", ".join(removed),
+                )
+            return [new_deployment]
+
+        self._modify_user_deployments(modify_func)
+
     def remove_user_deployment_from_configmap(
         self,
         name: str,
@@ -558,7 +583,28 @@ class DagsterUserCodeHandler:
             return True
         return isinstance(exc.status, dict) and exc.status.get("code") == 409
 
-    def acquire_semaphore(self, reset_lock: bool = False, name: str | None = None) -> bool:
+    @staticmethod
+    def _is_lock_stale(data: dict[str, str], ttl_seconds: int, now: datetime) -> bool:
+        """Return True if a lock's acquired_at timestamp is older than ttl_seconds."""
+        if ttl_seconds <= 0:
+            return False
+        acquired_at_raw = data.get("acquired_at")
+        if not acquired_at_raw:
+            return False
+        try:
+            acquired_at = datetime.fromisoformat(acquired_at_raw)
+        except ValueError:
+            return False
+        if acquired_at.tzinfo is None:
+            acquired_at = acquired_at.replace(tzinfo=UTC)
+        return (now - acquired_at).total_seconds() >= ttl_seconds
+
+    def acquire_semaphore(
+        self,
+        reset_lock: bool = False,
+        name: str | None = None,
+        lock_ttl_seconds: int | None = None,
+    ) -> bool:
         """Acquires a semaphore by creating or atomically patching a configmap."""
         if reset_lock:
             try:
@@ -571,6 +617,20 @@ class DagsterUserCodeHandler:
             except kr8s.NotFoundError:
                 pass
 
+        ttl_seconds = (
+            self.config.dagster_chart_config.deployment_semaphore_ttl_seconds
+            if lock_ttl_seconds is None
+            else lock_ttl_seconds
+        )
+        now = datetime.now(UTC)
+        lock_id = uuid.uuid4().hex
+        lock_data: dict[str, str] = {
+            "locked": "true",
+            "locker": name or "",
+            "lock_id": lock_id,
+            "acquired_at": now.isoformat(),
+        }
+
         try:
             semaphore = ConfigMap.get(
                 self.config.dagster_chart_config.deployment_semaphore_name,
@@ -578,13 +638,21 @@ class DagsterUserCodeHandler:
                 api=self.api,
             )
             if semaphore.data.get("locked") == "true":
-                return False
-            patch_body: dict = {"data": {"locked": "true", "locker": name}}
+                if not self._is_lock_stale(semaphore.data, ttl_seconds, now):
+                    return False
+                logger.warning(
+                    "Deployment lock held by '%s' since %s is stale (>=%ss); reclaiming lock.",
+                    semaphore.data.get("locker", "Unknown Locking Deployment"),
+                    semaphore.data.get("acquired_at"),
+                    ttl_seconds,
+                )
+            patch_body: dict = {"data": lock_data}
             resource_version = semaphore.metadata.get("resourceVersion")
             if resource_version is not None:
                 patch_body["metadata"] = {"resourceVersion": resource_version}
             try:
                 semaphore.patch(patch_body)
+                self._lock_id = lock_id
                 return True
             except kr8s.NotFoundError:
                 return False
@@ -601,10 +669,11 @@ class DagsterUserCodeHandler:
                             "name": self.config.dagster_chart_config.deployment_semaphore_name,
                             "namespace": self.config.kubernetes_config.namespace,
                         },
-                        "data": {"locked": "true", "locker": name},
+                        "data": lock_data,
                     },
                     api=self.api,
                 ).create()
+                self._lock_id = lock_id
                 return True
             except kr8s.ServerError as exc:
                 if self._is_conflict_error(exc):
@@ -622,22 +691,95 @@ class DagsterUserCodeHandler:
         except kr8s.NotFoundError:
             return "Unknown Locking Deployment"
         locker = semaphore.data.get("locker")
-        if locker is not None:
+        if locker:
             return locker
         return "Unknown Locking Deployment"
 
     def release_semaphore(self) -> None:
-        """Releases the semaphore lock"""
+        """Releases the semaphore lock if still owned by this handler."""
+        expected_lock_id = self._lock_id
+        if expected_lock_id is None:
+            logger.debug("No deployment lock owned by this handler; skipping release.")
+            return
         try:
             semaphore = ConfigMap.get(
                 self.config.dagster_chart_config.deployment_semaphore_name,
                 namespace=self.config.kubernetes_config.namespace,
                 api=self.api,
             )
-            semaphore.patch({"data": {"locked": "false"}})
-            logger.debug("patched semaphore to locked: false")
+            if semaphore.data.get("locked") != "true":
+                logger.debug("Semaphore is already unlocked; skipping release.")
+                return
+            current_lock_id = semaphore.data.get("lock_id")
+            if current_lock_id != expected_lock_id:
+                logger.warning(
+                    "Deployment lock is now held by '%s' (lock_id=%s); skipping release.",
+                    semaphore.data.get("locker", "Unknown Locking Deployment"),
+                    current_lock_id or "<none>",
+                )
+                return
+            patch_body: dict = {
+                "data": {"locked": "false", "locker": "", "lock_id": "", "acquired_at": ""},
+            }
+            resource_version = semaphore.metadata.get("resourceVersion")
+            if resource_version is not None:
+                patch_body["metadata"] = {"resourceVersion": resource_version}
+            try:
+                semaphore.patch(patch_body)
+                logger.debug("patched semaphore to locked: false")
+            except kr8s.ServerError as exc:
+                if self._is_conflict_error(exc):
+                    logger.warning(
+                        "Deployment lock changed concurrently during release; skipping.",
+                    )
+                    return
+                raise
+        except kr8s.NotFoundError:
+            logger.debug("Semaphore configmap not found during release; nothing to unlock.")
         except Exception as e:
             logger.error("Failed to release deployment lock: %s", e)
+        finally:
+            self._lock_id = None
+
+    @contextmanager
+    def deployment_lock(
+        self,
+        name: str | None = None,
+        *,
+        reset_lock: bool = False,
+        lock_timeout: int = 600,
+        poll_interval: int = 10,
+    ) -> Iterator[None]:
+        """Acquire the cluster deployment lock with bounded wait, and release on exit."""
+        if lock_timeout < 0:
+            raise ValueError("lock_timeout must be non-negative")
+        if poll_interval <= 0:
+            raise ValueError("poll_interval must be positive")
+        deadline = time.monotonic() + lock_timeout
+        count = 0
+        while not self.acquire_semaphore(reset_lock=reset_lock and count == 0, name=name):
+            locker = self.acquire_semaphore_locker()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out after {lock_timeout}s waiting for deployment lock "
+                    f"(held by '{locker}'). You can force a reset with '--reset-lock'.",
+                )
+            sleep_for = min(poll_interval, remaining)
+            logger.error(
+                "Attempt %s: %s is in progress. Trying again in %.1f seconds. "
+                "You can force a reset of the deployment lock by using '--reset-lock'",
+                count,
+                locker,
+                sleep_for,
+            )
+            count += 1
+            time.sleep(sleep_for)
+
+        try:
+            yield
+        finally:
+            self.release_semaphore()
 
     def _get_project_name(self) -> str | None:
         import tomli

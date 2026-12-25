@@ -79,7 +79,7 @@ exclude = [
     "venv",
 ]
 reportMissingImports = false
-pythonVersion =  "3.10"
+pythonVersion = "3.11"
 
 [tool.ruff]
 force-exclude = true

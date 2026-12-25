@@ -176,6 +176,7 @@ class DagsterUserCodeChartConfiguration(BaseModel):
     deployments_configmap_name: str = "dagster-user-deployments-values-yaml"
     workspace_yaml_configmap_name: str = "dagster-workspace-yaml"
     deployment_semaphore_name: str = "dagster-uc-semaphore"
+    deployment_semaphore_ttl_seconds: int = 1800
     release_name: str = "dagster-user-code"
 
 
