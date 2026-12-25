@@ -256,6 +256,8 @@ Options:
 * -s, --deployment-name-suffix TEXT — Append a suffix to the default name (branch-based).
 * -n, --deployment-name TEXT — Override the name entirely (ignores suffix).
 * -r, --reset-lock — Reset the deployment semaphore if a previous deploy is stuck.
+* --lock-timeout INTEGER — Maximum time in seconds to wait for the deployment lock (default: 600).
+* --delete-all-others — Remove all other user code deployments from the cluster, leaving only this deployment.
 * -u, --use-sudo — Run the build tool with sudo.
 * --ignore-check — Skip the podman presence check (helpful in opinionated CI).
 * --extra-env TEXT (repeatable) — Inject extra environment variables into the user code pod (must be in format '{key}={value}').
@@ -280,6 +282,8 @@ dagster-uc [GLOBAL_OPTIONS] deployment revive -t tag -n name
 
 * -n, --name TEXT — Name of the deployment to revive (UI : will be normalized to --).
 * -t, --tag TEXT — Existing image tag to use.
+* -r, --reset-lock — Reset the deployment semaphore if a previous deploy is stuck.
+* --lock-timeout INTEGER — Maximum time in seconds to wait for the deployment lock (default: 600).
 
 ## Deployment Delete
 
@@ -292,6 +296,8 @@ Options:
 * -a, --all — Delete all deployment.
 * -n, --name TEXT — Delete a single deployment by name (UI : normalized to --).
 * -b, --branch TEXT — Use a branch name to compute the deployment name (respects project-name rules). Defaults to current git branch.
+* -r, --reset-lock — Reset the deployment semaphore if a previous deploy is stuck.
+* --lock-timeout INTEGER — Maximum time in seconds to wait for the deployment lock (default: 600).
 
 # Branch naming and deployments
 

@@ -57,6 +57,7 @@ from dagster_uc.config import load_config
                     "deployments_configmap_name": "dagster-user-deployments-values-yaml",
                     "workspace_yaml_configmap_name": "dagster-workspace-yaml",
                     "deployment_semaphore_name": "dagster-uc-semaphore",
+                    "deployment_semaphore_ttl_seconds": 1800,
                     "release_name": "dagster-user-code",
                 },
                 "hooks": {
@@ -116,6 +117,7 @@ from dagster_uc.config import load_config
                     "deployments_configmap_name": "dagster-user-deployments-values-yaml",
                     "workspace_yaml_configmap_name": "dagster-workspace-yaml",
                     "deployment_semaphore_name": "dagster-uc-semaphore",
+                    "deployment_semaphore_ttl_seconds": 1800,
                     "release_name": "dagster-user-code",
                 },
                 "hooks": {

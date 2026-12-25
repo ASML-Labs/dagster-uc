@@ -10,6 +10,7 @@ import subprocess
 import time
 from typing import Annotated, cast
 
+import httpx
 import kr8s
 import typer
 from kr8s.objects import (
@@ -391,25 +392,45 @@ def deployment_revive(
         typer.Option("--name", "-n", help="The name of the deployment to revive."),
     ],
     tag: Annotated[str, typer.Option("--tag", "-t", help="The tag of the deployment to revive.")],
+    reset_lock: Annotated[
+        bool,
+        typer.Option(
+            "--reset-lock",
+            "-r",
+            help="Reset the deployment semaphore of any ongoing other deployments.",
+        ),
+    ] = False,
+    lock_timeout: Annotated[
+        int,
+        typer.Option(
+            "--lock-timeout",
+            help="Maximum time in seconds to wait for the deployment lock.",
+        ),
+    ] = 600,
 ):
     """Revives an old deployment from the container registry."""
     # In case the UI name separator of the deployment is passed
     name = name.replace(":", "--")
 
-    if not handler._check_deployment_exists(
-        name,
+    with handler.deployment_lock(
+        name=name,
+        reset_lock=reset_lock,
+        lock_timeout=lock_timeout,
     ):
-        handler.add_user_deployment_to_configmap(
-            handler.gen_new_deployment_yaml(
-                name,
-                image_prefix=handler.config.docker_config.image_prefix,
-                tag=tag,
-            ),
-        )
-        handler.deploy_to_k8s()
-        logger.info("Deployed %s", name)
-    else:
-        raise Exception(f'Deployment "{name}" already exists')
+        if not handler._check_deployment_exists(
+            name,
+        ):
+            handler.add_user_deployment_to_configmap(
+                handler.gen_new_deployment_yaml(
+                    name,
+                    image_prefix=handler.config.docker_config.image_prefix,
+                    tag=tag,
+                ),
+            )
+            handler.deploy_to_k8s()
+            logger.info("Deployed %s", name)
+        else:
+            raise Exception(f'Deployment "{name}" already exists')
 
 
 @deployment_delete_app.callback(invoke_without_command=True)
@@ -438,11 +459,31 @@ def deployment_delete(
             help="Can be the branch name as-is, this will be converted to a dagster-uc compatible deployment name.",
         ),
     ] = None,
+    reset_lock: Annotated[
+        bool,
+        typer.Option(
+            "--reset-lock",
+            "-r",
+            help="Reset the deployment semaphore of any ongoing other deployments.",
+        ),
+    ] = False,
+    lock_timeout: Annotated[
+        int,
+        typer.Option(
+            "--lock-timeout",
+            help="Maximum time in seconds to wait for the deployment lock.",
+        ),
+    ] = 600,
 ) -> None:
     """Delete a registered user-code deployment from kubernetes."""
     if delete_all:
-        handler.remove_all_deployments()
-        handler.deploy_to_k8s(reload_dagster=True)
+        with handler.deployment_lock(
+            name="delete-all",
+            reset_lock=reset_lock,
+            lock_timeout=lock_timeout,
+        ):
+            handler.remove_all_deployments()
+            handler.deploy_to_k8s(reload_dagster=True)
         typer.echo("\033[1mDeleted all deployments\033[0m")
     else:
         if name is not None:
@@ -460,8 +501,13 @@ def deployment_delete(
                 project_name_override=config.project_name_override,
             ).full_name
 
-        handler.remove_user_deployment_from_configmap(name)
-        handler.deploy_to_k8s(reload_dagster=True)
+        with handler.deployment_lock(
+            name=name,
+            reset_lock=reset_lock,
+            lock_timeout=lock_timeout,
+        ):
+            handler.remove_user_deployment_from_configmap(name)
+            handler.deploy_to_k8s(reload_dagster=True)
         typer.echo(f"Deleted deployment \033[1m{name}\033[0m")
 
 
@@ -484,7 +530,7 @@ def check_deployment(
         ),
     ] = 60,
 ) -> None:
-    """This function executes before any other nested cli command is called and loads the configuration object."""
+    """Check the status and logs of a user code deployment."""
     if not name:
         name = handler.get_deployment_name(
             use_project_name=config.use_project_name,
@@ -501,17 +547,53 @@ def check_deployment(
             config.environment,
         )
     typer.echo(f"\033[1mStatus for deployment {name}\033[0m")
-    for pod in handler.api.get(
-        Pod,
-        label_selector=f"deployment={name}",
-        namespace=config.kubernetes_config.namespace,
-    ):
-        pod = cast(Pod, pod)
-        with contextlib.suppress(Exception):
+    pods = [
+        cast(Pod, pod)
+        for pod in handler.api.get(
+            Pod,
+            label_selector=f"deployment={name}",
+            namespace=config.kubernetes_config.namespace,
+        )
+    ]
+    if not pods:
+        logger.error(
+            "No pods found for deployment '%s' in namespace '%s'.",
+            name,
+            config.kubernetes_config.namespace,
+        )
+        raise typer.Exit(code=1)
+
+    code_server_started = False
+    for pod in pods:
+        try:
             for line in pod.logs(pretty=True, follow=True, timeout=timeout):  # type: ignore
                 typer.echo(line)
                 if "started dagster code server" in line.lower():
+                    code_server_started = True
                     break
+        except (
+            TimeoutError,
+            kr8s.ServerError,
+            kr8s.NotFoundError,
+            kr8s.APITimeoutError,
+            kr8s.ConnectionClosedError,
+            httpx.HTTPError,
+        ) as exc:
+            logger.warning(
+                "Failed while streaming logs for pod '%s': %s",
+                getattr(pod, "name", "<unknown>"),
+                exc,
+            )
+        if code_server_started:
+            break
+
+    if not code_server_started:
+        logger.error(
+            "Deployment '%s' did not report a started Dagster code server within %ss.",
+            name,
+            timeout,
+        )
+        raise typer.Exit(code=1)
 
 
 def _wait_for_code_pods(
@@ -608,6 +690,20 @@ def deployment_deploy(
             help="If this is provided in the format 'key=value', this supplies extra key-value pairs to docker_build_args, if an option is provided that is not in this format, an error is raised",
         ),
     ] = None,
+    lock_timeout: Annotated[
+        int,
+        typer.Option(
+            "--lock-timeout",
+            help="Maximum time in seconds to wait for the deployment lock.",
+        ),
+    ] = 600,
+    delete_all_others: Annotated[
+        bool,
+        typer.Option(
+            "--delete-all-others",
+            help="Remove all other user code deployments from the cluster, leaving only this deployment.",
+        ),
+    ] = False,
 ):
     """Handles deployment to kubernetes cluster."""
     handler._ensure_dagster_version_match()
@@ -646,18 +742,11 @@ def deployment_deploy(
             dagster_deployment.full_name,
             dagster_deployment.branch_name,
         )
-    count = 0
-    while not handler.acquire_semaphore(reset_lock, name=deployment_name):
-        logger.error(
-            "Attempt %s: %s is in progress. Trying again in 10 seconds. "
-            "You can force a reset of the deployment lock by using 'dagster-uc deployment deploy --reset-lock'",
-            count,
-            handler.acquire_semaphore_locker(),
-        )
-        count += 1
-        time.sleep(10)
-
-    try:
+    with handler.deployment_lock(
+        name=deployment_name,
+        reset_lock=reset_lock,
+        lock_timeout=lock_timeout,
+    ):
         logger.debug("Determining build tool...")
         if not ignore_check and not is_command_available(BuildTool.podman.value):
             raise Exception("Podman installation is required to run dagster-uc.")
@@ -688,7 +777,22 @@ def deployment_deploy(
                 tag=new_tag,
             )
 
-        if not handler._check_deployment_exists(deployment_name):
+        if delete_all_others:
+            logger.info(
+                "Replacing all deployments in '%s' with '%s' (--delete-all-others).",
+                config.environment,
+                deployment_name,
+            )
+            handler.replace_all_user_deployments_in_configmap(
+                handler.gen_new_deployment_yaml(
+                    deployment_name,
+                    image_prefix=handler.config.docker_config.image_prefix,
+                    tag=new_tag,
+                ),
+            )
+            handler.deploy_to_k8s(reload_dagster=True)
+            full_redeploy_done = True
+        elif not handler._check_deployment_exists(deployment_name):
             logger.info(
                 "Deployment with name '%s' does not exist yet in '%s'. Adding deployment to configmap",
                 deployment_name,
@@ -730,8 +834,6 @@ def deployment_deploy(
                     "Code deployment present in configmap and pod found...",
                 )
                 handler.deploy_to_k8s(reload_dagster=False)
-    finally:
-        handler.release_semaphore()
     if config.dagster_gui_url:
         typer.echo(
             f"Your assets: {config.dagster_gui_url.rstrip('/')}/locations/{deployment_name.replace('--', ':')}/assets\033[0m",
@@ -745,9 +847,54 @@ def deployment_deploy(
         timeout=timeout,
     )
 
-    with contextlib.suppress(Exception):
-        for code_pod in code_pods:
+    ready_pods = 0
+    failed_pods = 0
+    for code_pod in code_pods:
+        metadata = getattr(code_pod, "metadata", None)
+        if isinstance(metadata, dict) and metadata.get("deletionTimestamp"):
+            logger.debug(
+                "Skipping terminating pod '%s' during readiness wait.",
+                getattr(code_pod, "name", "<unknown>"),
+            )
+            continue
+        try:
             code_pod.wait("condition=Ready", timeout=timeout)  # type: ignore
+            ready_pods += 1
+        except kr8s.NotFoundError as exc:
+            logger.info(
+                "Pod '%s' for deployment '%s' disappeared during rollout: %s",
+                getattr(code_pod, "name", "<unknown>"),
+                deployment_name,
+                exc,
+            )
+        except (
+            TimeoutError,
+            kr8s.ServerError,
+            kr8s.APITimeoutError,
+            kr8s.ConnectionClosedError,
+            httpx.HTTPError,
+        ) as exc:
+            failed_pods += 1
+            logger.error(
+                "Pod '%s' for deployment '%s' did not become Ready within %ss: %s",
+                getattr(code_pod, "name", "<unknown>"),
+                deployment_name,
+                timeout,
+                exc,
+            )
+
+    if ready_pods == 0 or failed_pods > 0:
+        with contextlib.suppress(typer.Exit):
+            check_deployment(deployment_name, timeout=10)
+        logger.error(
+            "Rollout failed for deployment '%s': %s pod(s) ready, %s pod(s) failed within %ss.",
+            deployment_name,
+            ready_pods,
+            failed_pods,
+            timeout,
+        )
+        raise typer.Exit(code=1)
+
     check_deployment(deployment_name)
 
 

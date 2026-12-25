@@ -58,7 +58,6 @@ def test_deployment_deploy_uses_correct_timeout(
     config = load_config("dev", path="tests/config/.config_user_code_deployments.yaml")
     mock_handler = MagicMock()
     mock_handler.config = config
-    mock_handler.acquire_semaphore.return_value = True
     mock_handler._check_deployment_exists.return_value = deployment_exists
     mock_handler.check_if_code_pod_exists.return_value = pod_exists
     mock_pod = MagicMock()
